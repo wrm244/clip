@@ -183,10 +183,14 @@ struct ClipPanelView: View {
                 .padding(.horizontal, PanelMetrics.listPadding)
                 .padding(.vertical, PanelMetrics.listPadding)
             }
-            .onChange(of: store.selectedID) { _, newValue in
-                guard let newValue else { return }
+            // 观察「滚动请求」而不是 selectedID：鼠标点击某行只更新选中态，
+            // 绝不能滚动列表——否则行会在鼠标下方移位，接下来的点击就落到别的条目上。
+            // 键盘导航 / 程序化定位（选首项、搜索后选中项失效等）才会递增这个计数。
+            .onChange(of: store.selectionScrollRequest) { _, _ in
+                guard let id = store.selectedID else { return }
                 withAnimation(reduceMotion ? nil : .smooth(duration: 0.15)) {
-                    proxy.scrollTo(newValue, anchor: .center)
+                    // anchor 传 nil：选中行已经可见时不做任何滚动，只有离屏时才滚最小距离。
+                    proxy.scrollTo(id, anchor: nil)
                 }
             }
         }

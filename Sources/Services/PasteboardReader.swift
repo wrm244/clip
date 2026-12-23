@@ -62,8 +62,15 @@ enum PasteboardReader {
     }
 
     /// 读取剪贴板；无法识别或内容不合适时返回 nil。
-    static func read(_ pasteboard: NSPasteboard, maxItemBytes: Int) -> ClipDraft? {
-        let source = NSWorkspace.shared.frontmostApplication
+    ///
+    /// `sourceApp` 用于来源标注：面板弹出后 Clip 自己会成为前台应用，此时由
+    /// 调用方传入最近一个非 Clip 的前台应用，而不是把来源记成 Clip。
+    static func read(
+        _ pasteboard: NSPasteboard,
+        maxItemBytes: Int,
+        sourceApp: NSRunningApplication? = nil
+    ) -> ClipDraft? {
+        let source = sourceApp ?? NSWorkspace.shared.frontmostApplication
         let sourceName = source?.localizedName
         let sourceBundleID = source?.bundleIdentifier
 

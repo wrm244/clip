@@ -8,15 +8,12 @@ import os
 final class ClipboardMonitor {
     private var timer: Timer?
     private var lastChangeCount: Int
-    /// 前台应用是 Clip 自己时的重试计数，避免误判导致漏采。
-    private var deferralCount = 0
-    /// 延后重试期间已解析好的草稿，配它对应的 changeCount。
+    /// 最近一个「非 Clip」的前台应用。
     ///
-    /// 重试每 0.4s 一次、最多 25 次；以前每轮都重新 `PasteboardReader.read`，
-    /// 而一次大图解析就是几百 MB 的拷贝（最多 25 遍，全在主线程）。changeCount
-    /// 没变就说明内容没变，解析一次留住就够。
-    private var deferredDraft: ClipDraft?
-    private var deferredChangeCount: Int?
+    /// 面板弹出 / 设置窗激活时前台应用是 Clip 自己，但内容往往正是用户刚从原应用
+    /// 复制、随后立刻呼出面板的。采集时若发现前台是 Clip，就用这个值标注来源，
+    /// 避免把来源记成 Clip 自己。
+    private var lastExternalApp: NSRunningApplication?
     /// 采集任务队列。多个 changeCount 事件必须按观察到顺序提交，否则两个内容的
     /// 哈希任务完成顺序不同，会让旧内容反而成为“最近使用”。
     private var ingestTask: Task<Void, Never>?
@@ -28,6 +25,10 @@ final class ClipboardMonitor {
         self.store = store
         self.settings = settings
         lastChangeCount = NSPasteboard.general.changeCount
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            lastExternalApp = front
+        }
     }
 
     func start() {
@@ -66,55 +67,53 @@ final class ClipboardMonitor {
     }
 
     private func poll() {
+        // 每轮都记一下最近的非 Clip 前台应用（轮询很便宜，只是读一个属性）。
+        // 不能用 `clipIsFrontmost` 来推迟采集：那是「自己写的」的过时假设，真正的
+        // 自写内容已经由粘贴板 marker 排除；而「复制后马上按热键呼出面板」时
+        // Clip 会在下一次轮询前变成前台应用，旧逻辑会把这次外部复制推迟 25 轮
+        //（约 10 秒）才采集，期间面板里看不到刚复制的内容，甚至会被之后的粘贴动作
+        // 覆盖掉，表现为「有时候复制了但没记上」。
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let clipIsFrontmost = frontmost?.bundleIdentifier == Bundle.main.bundleIdentifier
+        if !clipIsFrontmost, let frontmost {
+            lastExternalApp = frontmost
+        }
+
         let pasteboard = NSPasteboard.general
         let changeCount = pasteboard.changeCount
         guard changeCount != lastChangeCount else { return }
 
-        // 注意：这里先不把 lastChangeCount 更新为 changeCount。
-        // 面板是前台时要延后重试——如果此刻就记下新值，下一轮的
-        // guard 会因为「没有变化」直接短路，重试永远不会发生，
-        // 面板打开期间外部复制的内容就会被整段漏掉。
         // 只认本次启动生成的令牌，别人打上同名类型不算（否则采集可被任意压制）。
         let hasMarker = PasteboardReader.hasOwnMarker(pasteboard)
         let concealed = settings.ignoreConcealed && PasteboardReader.isConcealed(pasteboard)
-        let clipIsFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
 
-        if settings.isMonitoringEnabled, !hasMarker, !concealed {
-            // 面板打开时前台应用是 Clip 自己，这一刻的内容通常是我们自己写的；
-            // 但这是临时状态，稍后重试几次，避免把真正来自其他应用的内容漏掉。
-            if clipIsFrontmost {
-                deferralCount += 1
-                if deferralCount < 25 {
-                    // 只解析一次：changeCount 没变，内容就是同一份。
-                    if deferredChangeCount != changeCount {
-                        deferredDraft = PasteboardReader.read(pasteboard, maxItemBytes: settings.maxItemBytes)
-                        deferredChangeCount = changeCount
-                    }
-                    return
-                }
-            }
-            // 重试到最后一轮（或面板已收起）：有同 changeCount 的现成草稿就直接用。
-            let draft = deferredChangeCount == changeCount
-                ? deferredDraft
-                : PasteboardReader.read(pasteboard, maxItemBytes: settings.maxItemBytes)
-            if let draft {
-                lastChangeCount = changeCount
-                deferralCount = 0
-                deferredDraft = nil
-                deferredChangeCount = nil
-                Log.monitor.debug("采集到 \(draft.kind.rawValue, privacy: .public) 内容，\(draft.byteCount) 字节")
-                enqueueIngest(draft)
-                return
-            }
-            Log.monitor.debug("剪贴板内容无法识别，已跳过")
-        } else if hasMarker {
-            Log.monitor.debug("内容来自 Clip 自身的粘贴动作，已跳过")
+        if !settings.isMonitoringEnabled {
+            lastChangeCount = changeCount
+            return
         }
-
-        deferralCount = 0
-        deferredDraft = nil
-        deferredChangeCount = nil
+        if hasMarker {
+            lastChangeCount = changeCount
+            Log.monitor.debug("内容来自 Clip 自身的粘贴动作，已跳过")
+            return
+        }
+        if concealed {
+            lastChangeCount = changeCount
+            Log.monitor.debug("剪贴板内容被标记为敏感 / 临时，已跳过")
+            return
+        }
+        let sourceApp = clipIsFrontmost ? lastExternalApp : frontmost
+        guard let draft = PasteboardReader.read(
+            pasteboard,
+            maxItemBytes: settings.maxItemBytes,
+            sourceApp: sourceApp
+        ) else {
+            lastChangeCount = changeCount
+            Log.monitor.debug("剪贴板内容无法识别，已跳过")
+            return
+        }
         lastChangeCount = changeCount
+        Log.monitor.debug("采集到 \(draft.kind.rawValue, privacy: .public) 内容，\(draft.byteCount) 字节")
+        enqueueIngest(draft)
     }
 
     /// 将采集串行成一条链：哈希/图片转码可以并行准备，但真正进入 store

@@ -42,6 +42,14 @@ final class ClipStore {
     var previewVisible: Bool = true
     var toast: ClipToast?
 
+    /// 「把当前选中项滚入视野」的请求计数。
+    ///
+    /// 只有键盘导航 / 程序化定位选中项时才递增；鼠标点击某一行只改 `selectedID`、
+    /// 不动它。列表视图观察的是这个计数而不是 `selectedID`——否则每次选中变化都会
+    /// 触发一次滚动，点一行（或点行内按钮触发重排）时列表就在鼠标底下移位，
+    /// 紧接着的点击会落到别的条目上。
+    private(set) var selectionScrollRequest: UInt64 = 0
+
     /// 历史内容或顺序变化后的回调。桌面小组件据此导出只读快照（见 `WidgetFeedWriter`）。
     /// 只关心「会影响快照」的变化，因此搜索框输入（只改 visibleItems）不触发。
     @ObservationIgnored var onHistoryChange: (([ClipItem]) -> Void)?
@@ -114,6 +122,11 @@ final class ClipStore {
     /// 只在删除条目时随条目一起清掉。
     @ObservationIgnored private var detailCache: [ClipItem.ID: String] = [:]
 
+    /// 行标题（`title`）缓存。文本条目要 `collapse` 压行，是 O(前缀长度) 的扫描，
+    /// 而列表行在悬停、选中、滚动时都会重绘，每次重算一遍很浪费。条目内容不可变，
+    /// 与 `detailCache` 一样只在删除条目 / 清空 / 切换语言时失效。
+    @ObservationIgnored private var titleCache: [ClipItem.ID: String] = [:]
+
     init(settings: ClipSettings) {
         self.settings = settings
         previewVisible = settings.showPreview
@@ -140,9 +153,10 @@ final class ClipStore {
             return
         }
         items = applyRetention(loaded)
-        // 整体重载：搜索索引与副标题缓存一起重建（懒填充）
+        // 整体重载：搜索索引与行文案缓存一起重建（懒填充）
         searchIndex = [:]
         detailCache = [:]
+        titleCache = [:]
         sortItems()
         rebuildVisible()
         notifyHistoryChanged()
@@ -346,11 +360,25 @@ final class ClipStore {
         guard !isErasing else { return }
         guard let index = itemsByID[id], items.indices.contains(index) else { return }
         let removed = items[index]
+        let wasSelected = selectedID == id
+        let removedVisibleIndex = visibleIndexByID[id]
         searchIndex[removed.id] = nil
         detailCache[removed.id] = nil
+        titleCache[removed.id] = nil
         items.remove(at: index)
         reindexItems()
         rebuildVisible()
+        // 删除的是当前选中项时，选中它原位置上的下一条（删的是最后一条则选新的最后一条）。
+        // `rebuildVisible` 里的 `ensureSelection` 会先回退到第一条，这里改成邻近条目：
+        // 剩余行在同一位置，选中态不会跳到列表顶部。
+        if wasSelected {
+            if visibleItems.isEmpty {
+                selectedID = nil
+            } else {
+                let next = min(removedVisibleIndex ?? 0, visibleItems.count - 1)
+                selectedID = visibleItems[next].id
+            }
+        }
         notifyHistoryChanged()
         // 只删数据库记录，Blob 文件留到撤销窗口结束：这一条要是被 ⌘Z 恢复，
         // 图片 / 富文本仍然在，不用重新转码。真正删文件在 `scheduleRemovalUndo` 里。
@@ -454,6 +482,7 @@ final class ClipStore {
         for item in dropped {
             searchIndex[item.id] = nil
             detailCache[item.id] = nil
+            titleCache[item.id] = nil
         }
         items.removeAll { !(keepingPinned && $0.isPinned) }
         reindexItems()
@@ -486,6 +515,7 @@ final class ClipStore {
         items = []
         searchIndex = [:]
         detailCache = [:]
+        titleCache = [:]
         ImageCache.shared.clear()
         reindexItems()
         rebuildVisible()
@@ -507,19 +537,29 @@ final class ClipStore {
         return visibleItems[index]
     }
 
+    /// 请求列表把当前选中项滚入视野。只有键盘导航与程序化定位会调用；
+    /// 鼠标点击选中不改动这个计数，所以不会触发滚动（见 `selectionScrollRequest`）。
+    private func requestSelectionScroll() {
+        guard selectedID != nil else { return }
+        selectionScrollRequest &+= 1
+    }
+
     func ensureSelection() {
         if let selectedID, visibleIndexByID[selectedID] != nil { return }
         selectedID = visibleItems.first?.id
+        requestSelectionScroll()
     }
 
     func selectFirst() {
         selectedID = visibleItems.first?.id
+        requestSelectionScroll()
     }
 
     /// 直接选中指定条目（仅当它当前可见时生效）。
     func select(id: ClipItem.ID) {
         guard visibleIndexByID[id] != nil else { return }
         selectedID = id
+        requestSelectionScroll()
     }
 
     func moveSelection(by delta: Int) {
@@ -529,20 +569,19 @@ final class ClipStore {
         }
         guard let currentID = selectedID, let current = visibleIndexByID[currentID] else {
             selectedID = visibleItems.first?.id
+            requestSelectionScroll()
             return
         }
         let next = min(max(current + delta, 0), visibleItems.count - 1)
+        guard next != current else { return }
         selectedID = visibleItems[next].id
+        requestSelectionScroll()
     }
 
     func removeSelected() {
-        guard let id = selectedID, let index = visibleIndexByID[id] else { return }
+        // 选中项删除后的邻近选中与滚动请求由 `remove(_:)` / `finishRebuild` 统一处理。
+        guard let id = selectedID, visibleIndexByID[id] != nil else { return }
         remove(id)
-        guard !visibleItems.isEmpty else {
-            selectedID = nil
-            return
-        }
-        selectedID = visibleItems[min(index, visibleItems.count - 1)].id
     }
 
     func togglePinSelected() {
@@ -562,6 +601,7 @@ final class ClipStore {
     func localizationDidChange() {
         searchIndex = [:]
         detailCache = [:]
+        titleCache = [:]
         rebuildVisible()
         notifyHistoryChanged()
     }
@@ -591,6 +631,14 @@ final class ClipStore {
             return lhs.lastUsedAt > rhs.lastUsedAt
         }
         reindexItems()
+    }
+
+    /// 行标题。走缓存，避免每次重绘都对长文本重新压行。
+    func title(for item: ClipItem) -> String {
+        if let cached = titleCache[item.id] { return cached }
+        let value = item.title
+        titleCache[item.id] = value
+        return value
     }
 
     /// 行副标题。走缓存，避免每次重绘都对超长文本重新做字符 / 行数统计。
@@ -817,6 +865,7 @@ final class ClipStore {
         for item in dropped {
             searchIndex[item.id] = nil
             detailCache[item.id] = nil
+            titleCache[item.id] = nil
         }
         let droppedIDs = dropped.map(\.id)
         let droppedBlobs = dropped.flatMap(\.blobNames)

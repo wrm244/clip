@@ -146,6 +146,8 @@ final class ImageCache {
         for name in names {
             let key = name as NSString
             thumbnails.removeObject(forKey: key)
+            // 缩略图写盘失败时用原图现算的缩略图存在独立 key 下，也要一起清掉。
+            thumbnails.removeObject(forKey: "fallback:\(name)" as NSString)
             previews.removeObject(forKey: key)
         }
     }

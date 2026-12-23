@@ -17,7 +17,8 @@ struct ClipRowView: View {
             leading
             VStack(alignment: .leading, spacing: 2) {
                 // 搜索命中的片段高亮：用户不用再逐字比对「为什么这一条被命中」。
-                Text(SearchHighlight.attributed(item.title, keywords: coordinator.store.highlightKeywords))
+                // 标题走 store 缓存：文本条目的压行是 O(前缀长度)，悬停也会重绘这一行。
+                Text(SearchHighlight.attributed(coordinator.store.title(for: item), keywords: coordinator.store.highlightKeywords))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -138,44 +139,59 @@ struct ClipRowView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(Color.accentColor)
             }
-            Text(item.relativeTime)
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .fixedSize()
-            if isHovering {
-                // 图片没有纯文本形态（⌥↩ 对图片仍按图片写回），这一行不给按钮，
-                // 否则点了等于什么都没变。
-                if item.kind != .image {
-                    Button {
-                        coordinator.paste(item, plainText: true)
-                    } label: {
-                        Image(systemName: "doc.plaintext")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .help(L("粘贴为纯文本"))
-                }
-                Button {
-                    coordinator.store.togglePin(item.id)
-                } label: {
-                    Image(systemName: item.isPinned ? "pin.slash" : "pin")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help(item.isPinned ? L("取消固定") : L("固定"))
-
-                Button {
-                    coordinator.store.remove(item.id)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help(L("删除"))
+            // 时间与悬停按钮叠在同一格里，两层始终都参与布局：
+            // 以前按 `if isHovering` 插入按钮，鼠标一进这一行，整行右侧突然多出一截，
+            // 时间和标题跟着左移；按钮还可能正好出现在光标下方，本意是选中这一行
+            // 却点到了删除。叠放后悬停只切换不透明度，行的尺寸和文字位置完全不变。
+            ZStack(alignment: .trailing) {
+                Text(item.relativeTime)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize()
+                    .opacity(isHovering ? 0 : 1)
+                hoverActions
+                    .opacity(isHovering ? 1 : 0)
+                    .disabled(!isHovering)
+                    .allowsHitTesting(isHovering)
+                    .accessibilityHidden(!isHovering)
             }
+        }
+    }
+
+    private var hoverActions: some View {
+        HStack(spacing: 7) {
+            // 图片没有纯文本形态（⌥↩ 对图片仍按图片写回），这一行不给按钮，
+            // 否则点了等于什么都没变。
+            if item.kind != .image {
+                Button {
+                    coordinator.paste(item, plainText: true)
+                } label: {
+                    Image(systemName: "doc.plaintext")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(L("粘贴为纯文本"))
+            }
+            Button {
+                coordinator.store.togglePin(item.id)
+            } label: {
+                Image(systemName: item.isPinned ? "pin.slash" : "pin")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help(item.isPinned ? L("取消固定") : L("固定"))
+
+            Button {
+                coordinator.store.remove(item.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help(L("删除"))
         }
     }
 

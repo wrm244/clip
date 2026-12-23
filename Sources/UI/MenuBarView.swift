@@ -111,7 +111,7 @@ struct MenuBarView: View {
                 .frame(height: 26)
             } else {
                 ForEach(store.items.prefix(5)) { item in
-                    MenuBarRow(item: item) {
+                    MenuBarRow(item: item, title: store.title(for: item)) {
                         MenuBarPanel.dismiss?()
                         coordinator.paste(item)
                     }
@@ -297,6 +297,7 @@ private final class MenuActionTarget: NSObject {
 /// 菜单栏里的最近记录行。
 private struct MenuBarRow: View {
     let item: ClipItem
+    let title: String
     let action: () -> Void
 
     @State private var isHovering = false
@@ -308,7 +309,7 @@ private struct MenuBarRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .frame(width: 16)
-                Text(item.title)
+                Text(title)
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .truncationMode(.middle)
